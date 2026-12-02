@@ -14,10 +14,12 @@ import java.net.InetAddress;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.UnknownHostException;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.net.http.HttpTimeoutException;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
+import java.io.BufferedInputStream;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -42,11 +44,15 @@ public final class SafeFetcher {
 
     public static final int MAX_REDIRECTS = 3;
 
-    private static final HttpClient CLIENT = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(8))
-            .followRedirects(HttpClient.Redirect.NEVER) // we follow redirects ourselves, checking each one
-            .build();
-
+    private static final java.util.concurrent.ScheduledThreadPoolExecutor DEADLINES =
+            new java.util.concurrent.ScheduledThreadPoolExecutor(1, task -> {
+                Thread thread = new Thread(task, "page-fetch-deadline");
+                thread.setDaemon(true);
+                return thread;
+            });
+    static {
+        DEADLINES.setRemoveOnCancelPolicy(true);
+    }
     private SafeFetcher() {
     }
 
@@ -97,51 +103,61 @@ public final class SafeFetcher {
      * @throws SourceUnavailableException if the site can't be reached or is too slow
      * @throws ContentExtractionException if it redirects too often or to a broken address
      */
+    @SuppressWarnings("try") // The deadline must also close a socket blocked in a read.
     public static FetchedPage fetch(URI start, Duration timeout, int maxBytes) throws UnpromptedException {
-        URI current = checkUrl(start.toString());
+        URI current = parseUrl(start.toString());
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
-            HttpRequest request = HttpRequest.newBuilder(current)
-                    .timeout(timeout)
-                    .header("User-Agent", Http.USER_AGENT)
-                    .header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5")
-                    .header("Accept-Encoding", "gzip")
-                    .GET()
-                    .build();
-            HttpResponse<InputStream> response;
-            // CONCEPT: Exception Handling — low-level network errors become friendly messages.
-            try {
-                response = CLIENT.send(request, HttpResponse.BodyHandlers.ofInputStream());
-            } catch (HttpTimeoutException ex) {
-                throw new SourceUnavailableException("That site took longer than " + timeout.getSeconds()
-                        + " seconds to answer.", "Try again in a moment, or try a different page.", ex);
-            } catch (IOException ex) {
-                throw new SourceUnavailableException("We couldn't reach that site.",
-                        "Check the link and your internet connection.", ex);
-            } catch (InterruptedException ex) {
-                Thread.currentThread().interrupt();
-                throw new SourceUnavailableException("The download was cancelled.", "Try again.", ex);
-            }
-
-            int status = response.statusCode();
-            if (status >= 300 && status < 400 && response.headers().firstValue("Location").isPresent()) {
-                closeQuietly(response.body());
-                String location = response.headers().firstValue("Location").get();
+            InetSocketAddress endpoint = resolvePublicEndpoint(current);
+            try (Socket socket = new Socket(java.net.Proxy.NO_PROXY)) {
+                long millis = Math.max(1, timeout.toMillis());
+                var deadline = DEADLINES.schedule(() -> {
+                    try { socket.close(); } catch (IOException ignored) { }
+                }, millis, java.util.concurrent.TimeUnit.MILLISECONDS);
                 try {
-                    URI next = current.resolve(new URI(location.trim().replace(" ", "%20")));
-                    current = checkUrl(next.toString()); // a redirect must be safe too
-                } catch (URISyntaxException ex) {
-                    throw new ContentExtractionException("That site redirected us to a broken address.",
-                            "Open the link in your browser and copy the final address.", ex);
+                    socket.connect(endpoint, (int) Math.min(Integer.MAX_VALUE, millis));
+                    try (Socket transport = secureIfNeeded(socket, current, endpoint.getPort())) {
+                        String target = current.getRawPath();
+                        if (target.isEmpty()) target = "/";
+                        if (current.getRawQuery() != null) target += "?" + current.getRawQuery();
+                        // HTTP/1.0 requests a close-delimited response and avoids chunk framing.
+                        String request = "GET " + target + " HTTP/1.0\r\nHost: " + current.getRawAuthority()
+                                + "\r\nUser-Agent: " + Http.USER_AGENT + "\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n";
+                        transport.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+                        InputStream in = new BufferedInputStream(transport.getInputStream());
+                        java.net.http.HttpHeaders headers;
+                        int status;
+                        int[] budget = {65536};
+                        do {
+                            String line = readLine(in, budget);
+                            if (!line.matches("HTTP/1\\.[01] [1-5][0-9]{2}( .*)?")) throw new IOException("Invalid HTTP status");
+                            status = Integer.parseInt(line.substring(9, 12));
+                            var values = new java.util.TreeMap<String, java.util.List<String>>(String.CASE_INSENSITIVE_ORDER);
+                            while (!(line = readLine(in, budget)).isEmpty()) {
+                                int colon = line.indexOf(':');
+                                if (colon < 1) throw new IOException("Invalid HTTP header");
+                                values.computeIfAbsent(line.substring(0, colon), k -> new java.util.ArrayList<>())
+                                        .add(line.substring(colon + 1).trim());
+                            }
+                            headers = java.net.http.HttpHeaders.of(values, (k, v) -> true);
+                        } while (status < 200 && status != 101);
+                        String location = headers.firstValue("Location").orElse(null);
+                        if (status >= 300 && status < 400 && location != null) {
+                            current = parseUrl(current.resolve(new URI(location.replace(" ", "%20"))).toASCIIString());
+                            continue;
+                        }
+                        String type = headers.firstValue("Content-Type").orElse("").toLowerCase(Locale.ROOT);
+                        FetchedPage empty = new FetchedPage(current, status, type, new byte[0]);
+                        if (status < 200 || status >= 300 || !empty.looksLikeHtml()) return empty;
+                        if (headers.firstValue("Transfer-Encoding").isPresent()) throw new IOException("Unexpected transfer coding");
+                        if ("gzip".equalsIgnoreCase(headers.firstValue("Content-Encoding").orElse(""))) in = new GZIPInputStream(in);
+                        return new FetchedPage(current, status, type, in.readNBytes(maxBytes));
+                    }
+                } finally {
+                    deadline.cancel(false);
                 }
-                continue;
+            } catch (IOException | IllegalArgumentException | URISyntaxException ex) {
+                throw new SourceUnavailableException("The page download failed.", "Check the link and try again.", ex);
             }
-            String contentType = response.headers().firstValue("Content-Type").orElse("").toLowerCase(Locale.ROOT);
-            FetchedPage page = new FetchedPage(current, status, contentType, new byte[0]);
-            if (status >= 300 || !page.looksLikeHtml()) {
-                closeQuietly(response.body()); // an error page or a PDF/image: don't download it
-                return page;
-            }
-            return new FetchedPage(current, status, contentType, readCapped(response, maxBytes));
         }
         throw new ContentExtractionException("That link redirected too many times.",
                 "Open it in your browser and copy the final address.");
@@ -154,6 +170,12 @@ public final class SafeFetcher {
      * @throws InvalidInputException if it isn't http(s), or it points at a local/private address
      */
     public static URI checkUrl(String rawUrl) throws InvalidInputException {
+        URI uri = parseUrl(rawUrl);
+        resolvePublicEndpoint(uri);
+        return uri;
+    }
+
+    private static URI parseUrl(String rawUrl) throws InvalidInputException {
         if (Text.isBlank(rawUrl)) {
             throw new InvalidInputException("Paste a link to distill.", "For example https://docs.python.org/3/tutorial/");
         }
@@ -179,25 +201,31 @@ public final class SafeFetcher {
             throw new InvalidInputException("Links to this computer or a private network can't be distilled.",
                     "Use a public web page instead.");
         }
-        // Known limitation (a "time-of-check / time-of-use" gap): HttpClient looks the host up
-        // again when it connects, so a DNS server that changes its answer between our check
-        // and the connection ("DNS rebinding") could still sneak through. Fixing that fully
-        // needs connecting to the exact IP we checked, which HttpClient doesn't support.
-        try {
-            // Look up every IP address of the host and refuse if ANY is private.
-            for (InetAddress address : InetAddress.getAllByName(host)) {
-                if (isPrivateAddress(address)) {
-                    throw new InvalidInputException("Links to this computer or a private network can't be distilled.",
-                            "Use a public web page instead.");
-                }
-            }
-        } catch (UnknownHostException ex) {
-            throw new InvalidInputException("We couldn't find the website \"" + host + "\".",
-                    "Check the spelling of the link, or your internet connection.");
+        if (uri.getRawUserInfo() != null || uri.getPort() > 65535 || host.contains("%")) {
+            throw new InvalidInputException("Invalid website address.", "Use a public web page instead.");
         }
-        return uri;
+        return URI.create(uri.toASCIIString());
     }
 
+    private static InetSocketAddress resolvePublicEndpoint(URI uri) throws InvalidInputException {
+        int port = uri.getPort() >= 0 ? uri.getPort() : ("https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80);
+        try {
+            return validatedEndpoint(InetAddress.getAllByName(uri.getHost()), port);
+        } catch (UnknownHostException ex) {
+            throw new InvalidInputException("We couldn't find that website.", "Check the spelling of the link.");
+        }
+    }
+
+    static InetSocketAddress validatedEndpoint(InetAddress[] answers, int port) throws InvalidInputException {
+        for (InetAddress answer : answers) {
+            if (isPrivateAddress(answer)) {
+                throw new InvalidInputException("Links to this computer or a private network can't be distilled.",
+                        "Use a public web page instead.");
+            }
+        }
+        // Construct from the vetted address object. The socket never resolves the name again.
+        return new InetSocketAddress(answers[0], port);
+    }
     /** True for loopback (127.x), private (10.x, 172.16–31.x, 192.168.x), link-local (169.254.x) and similar. */
     public static boolean isPrivateAddress(InetAddress address) {
         if (address.isLoopbackAddress() || address.isAnyLocalAddress() || address.isLinkLocalAddress()
@@ -266,32 +294,27 @@ public final class SafeFetcher {
         return null;
     }
 
-    /** Reads at most maxBytes of the body; anything after that is ignored. */
-    private static byte[] readCapped(HttpResponse<InputStream> response, int maxBytes) throws SourceUnavailableException {
-        boolean gzip = response.headers().firstValue("Content-Encoding").orElse("").equalsIgnoreCase("gzip");
-        // CONCEPT: Exception Handling — try-with-resources closes the network stream for us.
-        try (InputStream raw = response.body();
-             InputStream in = gzip ? new GZIPInputStream(raw) : raw) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buffer = new byte[16384];
-            int read;
-            while (out.size() < maxBytes && (read = in.read(buffer, 0, Math.min(buffer.length, maxBytes - out.size()))) != -1) {
-                out.write(buffer, 0, read);
-            }
-            return out.toByteArray();
-        } catch (IOException ex) {
-            throw new SourceUnavailableException("The download from that site was interrupted.", "Try again.", ex);
-        }
+    private static Socket secureIfNeeded(Socket socket, URI uri, int port) throws IOException {
+        if (!"https".equalsIgnoreCase(uri.getScheme())) return socket;
+        SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
+        SSLSocket tls = (SSLSocket) factory.createSocket(socket, uri.getHost(), port, true);
+        SSLParameters parameters = tls.getSSLParameters();
+        parameters.setEndpointIdentificationAlgorithm("HTTPS");
+        tls.setSSLParameters(parameters);
+        tls.startHandshake();
+        return tls;
     }
 
-    private static void closeQuietly(InputStream in) {
-        try {
-            in.close();
-        } catch (IOException ignored) {
-            // nothing useful to do: we are throwing the body away anyway
+    private static String readLine(InputStream in, int[] budget) throws IOException {
+        ByteArrayOutputStream line = new ByteArrayOutputStream();
+        while (--budget[0] >= 0) {
+            int next = in.read();
+            if (next == -1) throw new IOException("Incomplete HTTP headers");
+            if (next == '\n') return line.toString(StandardCharsets.ISO_8859_1).replaceFirst("\\r$", "");
+            line.write(next);
         }
+        throw new IOException("HTTP headers too large");
     }
-
     /** "application/pdf" → "a PDF", "image/png" → "an image", ... for friendly error messages. */
     public static String describeType(String contentType) {
         if (contentType.contains("pdf")) {

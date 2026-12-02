@@ -55,6 +55,7 @@ public class TestRunner {
         libraryDuplicates();
         userValidation();
         textHelpers();
+        check("Fetcher pins the validated address and rejects mixed DNS answers", com.unprompted.util.EndpointChecks.pinsValidatedAddress());
         serverChecks();
         pageMetaChecks();
 

@@ -26,7 +26,7 @@ rmdir /s /q "%BUILD%"
 
 if /i "%~1"=="test" (
   if not exist out\test mkdir out\test
-  javac --release 11 -encoding UTF-8 -Xlint:all -cp out -d out\test test\TestRunner.java
+  javac --release 11 -encoding UTF-8 -Xlint:all -sourcepath test -cp out -d out\test test\TestRunner.java
   if errorlevel 1 exit /b 1
   java -cp "out;out\test" TestRunner
 ) else (
